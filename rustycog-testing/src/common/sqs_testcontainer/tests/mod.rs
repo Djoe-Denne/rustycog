@@ -12,6 +12,29 @@ use std::{
 use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
 
 #[test]
+fn localstack_fixture_disables_network_downloads_and_eager_loads_sqs() {
+    let request = super::build_localstack_image("sqs-unit-test", 4566);
+    let env: std::collections::HashMap<String, String> = request
+        .env_vars()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(env.get("SERVICES").map(String::as_str), Some("sqs"));
+    assert_eq!(
+        env.get("SKIP_SSL_CERT_DOWNLOAD").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        env.get("SKIP_INFRA_DOWNLOADS").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(env.get("DISABLE_EVENTS").map(String::as_str), Some("1"));
+    assert_eq!(
+        env.get("EAGER_SERVICE_LOADING").map(String::as_str),
+        Some("1")
+    );
+}
+
+#[test]
 fn sqs_constructor_future_is_send() {
     fn require_send(_: impl std::future::Future + Send) {}
 

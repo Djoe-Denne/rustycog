@@ -726,6 +726,32 @@ fn sqs_config_for_container(
     Ok(sqs_config)
 }
 
+const LOCALSTACK_ENV: &[(&str, &str)] = &[
+    ("SERVICES", "sqs"),
+    ("DEBUG", "1"),
+    ("SKIP_SSL_CERT_DOWNLOAD", "1"),
+    ("SKIP_INFRA_DOWNLOADS", "1"),
+    ("DISABLE_EVENTS", "1"),
+    ("EAGER_SERVICE_LOADING", "1"),
+    ("DATA_DIR", "/tmp/localstack/data"),
+    ("DOCKER_HOST", "unix:///var/run/docker.sock"),
+    ("HOST_TMP_FOLDER", "/tmp"),
+];
+
+fn build_localstack_image(
+    container_name: &str,
+    sqs_port: u16,
+) -> testcontainers::ContainerRequest<GenericImage> {
+    let mut request: testcontainers::ContainerRequest<GenericImage> =
+        GenericImage::new("localstack/localstack", "3.0.2").into();
+    for (key, value) in LOCALSTACK_ENV {
+        request = request.with_env_var(*key, *value);
+    }
+    request
+        .with_container_name(container_name)
+        .with_mapped_port(sqs_port, testcontainers::core::ContainerPort::Tcp(4566))
+}
+
 async fn start_test_sqs_container(
 ) -> Result<(Arc<TestSqsContainer>, SqsConfig), Box<dyn std::error::Error>> {
     info!("Creating new SQS LocalStack test container");
@@ -740,14 +766,7 @@ async fn start_test_sqs_container(
     let sqs_port = sqs_config.actual_port();
 
     let attempt = super::fixture_runtime::Attempt::prepare("sqs", sqs_port).await?;
-    let localstack_image = GenericImage::new("localstack/localstack", "3.0.2")
-        .with_env_var("SERVICES", "sqs")
-        .with_env_var("DEBUG", "1")
-        .with_env_var("DATA_DIR", "/tmp/localstack/data")
-        .with_env_var("DOCKER_HOST", "unix:///var/run/docker.sock")
-        .with_env_var("HOST_TMP_FOLDER", "/tmp")
-        .with_container_name(attempt.name())
-        .with_mapped_port(sqs_port, testcontainers::core::ContainerPort::Tcp(4566));
+    let localstack_image = build_localstack_image(attempt.name(), sqs_port);
 
     info!("Starting LocalStack SQS container on port {}...", sqs_port);
     let sqs_container = attempt.start(localstack_image.start()).await?;

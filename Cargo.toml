@@ -217,7 +217,7 @@ moka = { version = "0.12", features = ["future"], optional = true }
 rand = { version = "0.9", optional = true }
 rdkafka = { version = "0.37", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
-rsa = { version = "0.9.10", optional = true }
+rsa = { version = "0.10.0", optional = true }
 rustls = { version = "0.23", features = ["aws_lc_rs"], optional = true }
 sea-orm = { version = "2.0.4", features = ["runtime-tokio-rustls", "sqlx-postgres", "macros", "postgres-use-serial-pk"], optional = true }
 sea-orm-migration = { version = "2.0.4", features = ["runtime-tokio-rustls", "sqlx-postgres"], optional = true }

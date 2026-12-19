@@ -7,10 +7,11 @@ use jsonwebtoken::{
     Algorithm, EncodingKey, Header,
 };
 use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
-use rsa::rand_core::{CryptoRng, RngCore};
+use rsa::rand_core::{TryCryptoRng, TryRng};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::PrivateKey;
 use serde::Serialize;
+use std::convert::Infallible;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -35,13 +36,7 @@ struct TestRs256Material {
 /// not pasted as PKCS#8 in the source.
 struct SplitMix64(u64);
 
-impl CryptoRng for SplitMix64 {}
-
-impl RngCore for SplitMix64 {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u64() as u32
-    }
-
+impl SplitMix64 {
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -49,25 +44,35 @@ impl RngCore for SplitMix64 {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
+}
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+impl TryCryptoRng for SplitMix64 {}
+
+impl TryRng for SplitMix64 {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.next_u64() as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         for chunk in dest.chunks_mut(8) {
             let n = self.next_u64().to_le_bytes();
             chunk.copy_from_slice(&n[..chunk.len()]);
         }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rsa::rand_core::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
 fn generate_test_rs256_material() -> TestRs256Material {
     let mut rng = SplitMix64(0xA1F0_4A11_C0DE_5EED);
-    let private = RsaPrivateKey::new(&mut rng, 2048)
+    let private = PrivateKey::new(&mut rng, 2048)
         .unwrap_or_else(|err| panic!("test RS256 fixture keygen: {err}"));
-    let public = RsaPublicKey::from(&private);
+    let public = private.to_public_key();
     let private_pem = private
         .to_pkcs8_pem(LineEnding::LF)
         .unwrap_or_else(|err| panic!("test RS256 PKCS#8 encode: {err}"))
@@ -76,8 +81,8 @@ fn generate_test_rs256_material() -> TestRs256Material {
         .to_public_key_pem(LineEnding::LF)
         .unwrap_or_else(|err| panic!("test RS256 SPKI encode: {err}"));
     TestRs256Material {
-        n: URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
-        e: URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+        n: URL_SAFE_NO_PAD.encode(public.n_bytes()),
+        e: URL_SAFE_NO_PAD.encode(public.e_bytes()),
         private_pem,
         public_pem,
     }

@@ -18,6 +18,7 @@ mod workload;
 
 struct TestPki {
     _dir: tempfile::TempDir,
+    server_trust: reqwest::Certificate,
     server_cert_path: String,
     server_key_path: String,
     client_ca_path: String,
@@ -62,7 +63,7 @@ fn new_end_entity(
     sans: Vec<String>,
     common_name: &str,
     eku: ExtendedKeyUsagePurpose,
-    issuer: Option<(&Certificate, &KeyPair)>,
+    issuer: (&Certificate, &KeyPair),
 ) -> (Certificate, KeyPair) {
     let mut params = CertificateParams::new(sans).unwrap();
     params
@@ -71,10 +72,7 @@ fn new_end_entity(
     params.key_usages.push(KeyUsagePurpose::DigitalSignature);
     params.extended_key_usages.push(eku);
     let key_pair = KeyPair::generate().unwrap();
-    let cert = match issuer {
-        Some((ca, ca_key)) => params.signed_by(&key_pair, ca, ca_key).unwrap(),
-        None => params.self_signed(&key_pair).unwrap(),
-    };
+    let cert = params.signed_by(&key_pair, issuer.0, issuer.1).unwrap();
     (cert, key_pair)
 }
 
@@ -90,24 +88,25 @@ fn write_pem(path: &Path, contents: &str) -> String {
 fn generate_pki() -> TestPki {
     let dir = tempfile::tempdir().unwrap();
     let (ca_cert, ca_key) = new_ca("rustycog-test-client-ca");
+    let (server_ca, server_ca_key) = new_ca("rustycog-test-server-ca");
     let (foreign_ca, foreign_ca_key) = new_ca("rustycog-foreign-client-ca");
     let (server_cert, server_key) = new_end_entity(
         vec!["127.0.0.1".into(), "localhost".into()],
         "rustycog-test-server",
         ExtendedKeyUsagePurpose::ServerAuth,
-        None,
+        (&server_ca, &server_ca_key),
     );
     let (client_cert, client_key) = new_end_entity(
         vec!["mtls-client.test".into()],
         "mtls-client",
         ExtendedKeyUsagePurpose::ClientAuth,
-        Some((&ca_cert, &ca_key)),
+        (&ca_cert, &ca_key),
     );
     let (foreign_cert, foreign_key) = new_end_entity(
         vec!["foreign-client.test".into()],
         "foreign-client",
         ExtendedKeyUsagePurpose::ClientAuth,
-        Some((&foreign_ca, &foreign_ca_key)),
+        (&foreign_ca, &foreign_ca_key),
     );
 
     let server_cert_path = write_pem(&dir.path().join("server.crt"), &server_cert.pem());
@@ -115,6 +114,7 @@ fn generate_pki() -> TestPki {
     let client_ca_path = write_pem(&dir.path().join("client-ca.crt"), &ca_cert.pem());
 
     TestPki {
+        server_trust: reqwest::Certificate::from_der(server_ca.der()).unwrap(),
         server_cert_path,
         server_key_path,
         client_ca_path,
@@ -155,9 +155,11 @@ fn dual_bind_config(
     }
 }
 
-fn https_client(identity_pem: Option<&[u8]>) -> reqwest::Client {
+fn https_client(pki: &TestPki, identity_pem: Option<&[u8]>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(pki.server_trust.clone())
         .no_proxy()
         .timeout(Duration::from_secs(5));
     if let Some(pem) = identity_pem {
@@ -220,7 +222,7 @@ async fn one_way_tls_without_client_ca_has_no_peer_extension() {
     let port = ephemeral_port();
     let url = format!("https://127.0.0.1:{port}/peer");
     let handle = spawn_server(server_config(&pki, String::new(), port));
-    let client = https_client(None);
+    let client = https_client(&pki, None);
     wait_until_ready(&handle, &client, &url).await;
 
     let body = get_body(&client, &url).await;
@@ -236,7 +238,7 @@ async fn optional_client_auth_without_cert_has_no_peer_extension() {
     let port = ephemeral_port();
     let url = format!("https://127.0.0.1:{port}/peer");
     let handle = spawn_server(server_config(&pki, pki.client_ca_path.clone(), port));
-    let client = https_client(None);
+    let client = https_client(&pki, None);
     wait_until_ready(&handle, &client, &url).await;
 
     let body = get_body(&client, &url).await;
@@ -252,10 +254,10 @@ async fn trusted_client_cert_inserts_leaf_der_extension() {
     let port = ephemeral_port();
     let url = format!("https://127.0.0.1:{port}/peer");
     let handle = spawn_server(server_config(&pki, pki.client_ca_path.clone(), port));
-    let probe = https_client(None);
+    let probe = https_client(&pki, None);
     wait_until_ready(&handle, &probe, &url).await;
 
-    let client = https_client(Some(&pki.client_identity_pem));
+    let client = https_client(&pki, Some(&pki.client_identity_pem));
     let body = get_body(&client, &url).await;
     assert_eq!(body, format!("der:{}", hex_encode(&pki.client_leaf_der)));
 
@@ -269,10 +271,10 @@ async fn foreign_client_cert_fails_handshake() {
     let port = ephemeral_port();
     let url = format!("https://127.0.0.1:{port}/peer");
     let handle = spawn_server(server_config(&pki, pki.client_ca_path.clone(), port));
-    let probe = https_client(None);
+    let probe = https_client(&pki, None);
     wait_until_ready(&handle, &probe, &url).await;
 
-    let client = https_client(Some(&pki.foreign_identity_pem));
+    let client = https_client(&pki, Some(&pki.foreign_identity_pem));
     match client.get(&url).send().await {
         Err(_) => {}
         Ok(response) => assert!(
@@ -299,20 +301,20 @@ async fn required_client_cert_rejects_missing_and_foreign_ca() {
     let url = format!("https://127.0.0.1:{port}/peer");
     let handle = spawn_server(required_server_config(&pki, port));
 
-    let mesh = https_client(Some(&pki.client_identity_pem));
+    let mesh = https_client(&pki, Some(&pki.client_identity_pem));
     wait_until_ready(&handle, &mesh, &url).await;
     assert_eq!(
         get_body(&mesh, &url).await,
         format!("der:{}", hex_encode(&pki.client_leaf_der))
     );
 
-    let bare = https_client(None);
+    let bare = https_client(&pki, None);
     assert!(
         bare.get(&url).send().await.is_err(),
         "missing client certificate must fail the handshake"
     );
 
-    let foreign = https_client(Some(&pki.foreign_identity_pem));
+    let foreign = https_client(&pki, Some(&pki.foreign_identity_pem));
     match foreign.get(&url).send().await {
         Err(_) => {}
         Ok(response) => assert!(
@@ -360,19 +362,19 @@ async fn dual_bind_http_and_optional_mtls() {
 
     let plain = http_client();
     wait_until_ready(&handle, &plain, &cleartext_url).await;
-    let tls_probe = https_client(None);
+    let tls_probe = https_client(&pki, None);
     wait_until_ready(&handle, &tls_probe, &tls_url).await;
 
     assert_eq!(get_body(&plain, &cleartext_url).await, "none");
     assert_eq!(get_body(&tls_probe, &tls_url).await, "none");
 
-    let mesh = https_client(Some(&pki.client_identity_pem));
+    let mesh = https_client(&pki, Some(&pki.client_identity_pem));
     assert_eq!(
         get_body(&mesh, &tls_url).await,
         format!("der:{}", hex_encode(&pki.client_leaf_der))
     );
 
-    let foreign = https_client(Some(&pki.foreign_identity_pem));
+    let foreign = https_client(&pki, Some(&pki.foreign_identity_pem));
     match foreign.get(&tls_url).send().await {
         Err(_) => {}
         Ok(response) => assert!(
@@ -399,7 +401,7 @@ async fn matching_http_and_tls_port_binds_tls_only() {
         shared_port,
     ));
 
-    let tls_probe = https_client(None);
+    let tls_probe = https_client(&pki, None);
     wait_until_ready(&handle, &tls_probe, &tls_url).await;
     assert_eq!(get_body(&tls_probe, &tls_url).await, "none");
 
@@ -500,14 +502,14 @@ async fn owned_tls_preserves_optional_and_required_client_auth() {
         let mut server = start_router_owned(app, config).await.unwrap();
         let addresses = server.local_addrs();
         let url = format!("https://{}/peer", addresses[0]);
-        let trusted = https_client(Some(&pki.client_identity_pem));
+        let trusted = https_client(&pki, Some(&pki.client_identity_pem));
         let trusted_body = get_body(&trusted, &url).await;
-        let bare = https_client(None).get(&url).send().await;
+        let bare = https_client(&pki, None).get(&url).send().await;
         let bare_body = match bare {
             Ok(response) => Some(response.text().await.unwrap()),
             Err(_) => None,
         };
-        let foreign = https_client(Some(&pki.foreign_identity_pem))
+        let foreign = https_client(&pki, Some(&pki.foreign_identity_pem))
             .get(&url)
             .send()
             .await;
@@ -664,7 +666,7 @@ async fn owned_dual_bind_preserves_plain_http_and_trusted_mtls_metadata() {
     let addresses = server.local_addrs();
     let plain = get_body(&http_client(), &format!("http://{}/peer", addresses[0])).await;
     let secure = get_body(
-        &https_client(Some(&pki.client_identity_pem)),
+        &https_client(&pki, Some(&pki.client_identity_pem)),
         &format!("https://{}/peer", addresses[1]),
     )
     .await;

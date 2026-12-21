@@ -78,6 +78,8 @@ impl Mesh {
 
     fn client(&self, identity: Option<&Leaf>) -> Client {
         let mut builder = Client::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .add_root_certificate(reqwest::Certificate::from_der(self.ca.der()).unwrap());

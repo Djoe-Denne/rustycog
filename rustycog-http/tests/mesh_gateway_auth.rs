@@ -23,6 +23,7 @@ const ISSUER: &str = "https://idp.example/iam";
 
 struct Pki {
     _dir: tempfile::TempDir,
+    trust: reqwest::Certificate,
     server_cert_path: String,
     server_key_path: String,
     client_ca_path: String,
@@ -71,7 +72,7 @@ fn generate_pki() -> Pki {
     let dir = tempfile::tempdir().unwrap();
     let (ca, ca_key) = new_ca();
     let (server, server_key) = new_leaf(
-        "localhost",
+        "127.0.0.1",
         ExtendedKeyUsagePurpose::ServerAuth,
         &ca,
         &ca_key,
@@ -89,6 +90,7 @@ fn generate_pki() -> Pki {
         &ca_key,
     );
     Pki {
+        trust: reqwest::Certificate::from_der(ca.der()).unwrap(),
         server_cert_path: write_pem(&dir.path().join("server.crt"), &server.pem()),
         server_key_path: write_pem(&dir.path().join("server.key"), &server_key.serialize_pem()),
         client_ca_path: write_pem(&dir.path().join("ca.crt"), &ca.pem()),
@@ -197,8 +199,9 @@ async fn spawn(pki: &Pki, gateway_san: &str) -> Server {
         http: format!("http://127.0.0.1:{http_port}"),
         https: format!("https://127.0.0.1:{tls_port}"),
     };
-    wait_ready(&server, &client(None), &format!("{}/maybe", server.https)).await;
-    wait_ready(&server, &client(None), &format!("{}/maybe", server.http)).await;
+    let probe = client(pki, None);
+    wait_ready(&server, &probe, &format!("{}/maybe", server.https)).await;
+    wait_ready(&server, &probe, &format!("{}/maybe", server.http)).await;
     server
 }
 
@@ -217,9 +220,11 @@ async fn wait_ready(server: &Server, client: &reqwest::Client, url: &str) {
     }
 }
 
-fn client(identity: Option<&[u8]>) -> reqwest::Client {
+fn client(pki: &Pki, identity: Option<&[u8]>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(pki.trust.clone())
         .no_proxy()
         .timeout(Duration::from_secs(5));
     if let Some(pem) = identity {
@@ -243,7 +248,7 @@ async fn gateway_peer_principal_is_trusted() {
     install_crypto();
     let pki = generate_pki();
     let server = spawn(&pki, GATEWAY_SAN).await;
-    let gateway = client(Some(&pki.gateway_identity));
+    let gateway = client(&pki, Some(&pki.gateway_identity));
     let sub = Uuid::new_v4();
 
     let response = get_with_principal(&gateway, &format!("{}/me", server.https), sub).await;
@@ -267,7 +272,7 @@ async fn bearer_jwt_is_not_verified_in_mesh_mode() {
     install_crypto();
     let pki = generate_pki();
     let server = spawn(&pki, GATEWAY_SAN).await;
-    let gateway = client(Some(&pki.gateway_identity));
+    let gateway = client(&pki, Some(&pki.gateway_identity));
 
     let response = gateway
         .get(format!("{}/me", server.https))
@@ -286,7 +291,7 @@ async fn other_peers_cannot_inject_a_principal() {
     let sub = Uuid::new_v4();
     let me = format!("{}/me", server.https);
 
-    let other = client(Some(&pki.other_identity));
+    let other = client(&pki, Some(&pki.other_identity));
     assert_eq!(
         get_with_principal(&other, &me, sub).await.status(),
         StatusCode::FORBIDDEN
@@ -298,7 +303,7 @@ async fn other_peers_cannot_inject_a_principal() {
         StatusCode::FORBIDDEN
     );
 
-    let no_cert = client(None);
+    let no_cert = client(&pki, None);
     assert_eq!(
         get_with_principal(&no_cert, &me, sub).await.status(),
         StatusCode::FORBIDDEN
@@ -308,7 +313,7 @@ async fn other_peers_cannot_inject_a_principal() {
         StatusCode::UNAUTHORIZED
     );
 
-    let plain = client(None);
+    let plain = client(&pki, None);
     assert_eq!(
         get_with_principal(&plain, &format!("{}/me", server.http), sub)
             .await
@@ -358,7 +363,7 @@ async fn principal_namespace_is_reserved_on_raw_routes_even_with_mesh_auth_off()
     install_crypto();
     let pki = generate_pki();
     let server = spawn(&pki, "").await;
-    let other = client(Some(&pki.other_identity));
+    let other = client(&pki, Some(&pki.other_identity));
     for origin in [&server.https, &server.http] {
         let url = format!("{origin}/public");
         assert_eq!(
@@ -384,7 +389,7 @@ async fn gateway_configuration_cannot_grant_another_peer_header_authority() {
     let pki = generate_pki();
     let server = spawn(&pki, "mesh-client").await;
     for identity in [&pki.other_identity, &pki.gateway_identity] {
-        let peer = client(Some(identity));
+        let peer = client(&pki, Some(identity));
         let response =
             get_with_principal(&peer, &format!("{}/me", server.https), Uuid::new_v4()).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -396,7 +401,7 @@ async fn gateway_duplicate_headers_cannot_authenticate_or_become_anonymous() {
     install_crypto();
     let pki = generate_pki();
     let server = spawn(&pki, GATEWAY_SAN).await;
-    let gateway = client(Some(&pki.gateway_identity));
+    let gateway = client(&pki, Some(&pki.gateway_identity));
     for path in ["me", "maybe"] {
         for name in ["x-principal-iss", "x-principal-sub"] {
             let response = gateway
@@ -417,7 +422,7 @@ async fn principal_headers_are_ignored_when_mesh_mode_is_off() {
     install_crypto();
     let pki = generate_pki();
     let server = spawn(&pki, "").await;
-    let gateway = client(Some(&pki.gateway_identity));
+    let gateway = client(&pki, Some(&pki.gateway_identity));
 
     let response =
         get_with_principal(&gateway, &format!("{}/me", server.https), Uuid::new_v4()).await;

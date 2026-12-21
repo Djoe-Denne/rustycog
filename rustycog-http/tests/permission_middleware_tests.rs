@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use rustycog_framework::core::error::DomainError;
-use rustycog_framework::http::{AppState, AuthUser, RouteBuilder, UserIdExtractor};
+use rustycog_framework::http::{
+    start_router_owned, AppState, AuthUser, OwnedHttpServer, RouteBuilder, UserIdExtractor,
+};
 use rustycog_framework::permission::{
     InMemoryPermissionChecker, Permission, PermissionChecker, PrincipalPolicy, ResourceId,
     ResourceRef, Subject,
@@ -71,9 +72,7 @@ async fn ok_handler_one_level_optional_auth(
     "OK"
 }
 
-async fn make_server(
-    checker: Arc<InMemoryPermissionChecker>,
-) -> (SocketAddr, tokio::task::JoinHandle<Result<(), DomainError>>) {
+async fn make_server(checker: Arc<InMemoryPermissionChecker>) -> (SocketAddr, OwnedHttpServer) {
     let registry = Arc::new(rustycog_framework::command::CommandRegistry::default());
     let extractor = UserIdExtractor::from_resolved_secret(TEST_JWT_SECRET)
         .unwrap()
@@ -86,60 +85,55 @@ async fn make_server(
         extractor,
         checker as Arc<dyn PermissionChecker>,
     );
-    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
-
-    let handle = tokio::task::spawn(async move {
-        RouteBuilder::new(state)
-            .get("/orgs/{org_id}", ok_handler_one_level)
-            .authenticated()
-            .with_permission_on(Permission::Read, "organization")
-            .get("/orgs/{org_id}/members/{member_id}", ok_handler_two_level)
-            .authenticated()
-            .with_permission_on(Permission::Write, "organization")
-            .get(
-                "/orgs/{org_id}/members/{member_id}/roles/{role_id}",
-                ok_handler_three_level,
-            )
-            .authenticated()
-            .with_permission_on(Permission::Owner, "organization")
-            .get(
-                "/orgs/{org_id}/members/{member_id}/permissions/{resource}/{target_id}",
-                ok_handler_three_level_with_segment,
-            )
-            .authenticated()
-            .with_permission_on(Permission::Owner, "organization")
-            .get(
-                "/optional/orgs/{org_id}",
-                ok_handler_one_level_optional_auth,
-            )
-            .might_be_authenticated()
-            .with_permission_on(Permission::Read, "organization")
-            .get(
-                "/named/orgs/{org_id}/members/{member_id}",
-                ok_handler_two_level,
-            )
-            .authenticated()
-            .with_permission_on_param(Permission::Write, "organization", "org_id")
-            .build(rustycog_framework::config::ServerConfig {
-                host: "127.0.0.1".into(),
-                port: addr.port(),
-                tls_enabled: false,
-                tls_port: 0,
-                tls_cert_path: String::default(),
-                tls_key_path: String::default(),
-                tls_client_ca_path: String::default(),
-                tls_require_client_cert: false,
-            })
-            .await
-            .map_err(|e| DomainError::internal_error(&format!("Server startup failed: {e}")))?;
-        Ok(())
-    });
-
-    (addr, handle)
+    let app = RouteBuilder::new(state)
+        .get("/orgs/{org_id}", ok_handler_one_level)
+        .authenticated()
+        .with_permission_on(Permission::Read, "organization")
+        .get("/orgs/{org_id}/members/{member_id}", ok_handler_two_level)
+        .authenticated()
+        .with_permission_on(Permission::Write, "organization")
+        .get(
+            "/orgs/{org_id}/members/{member_id}/roles/{role_id}",
+            ok_handler_three_level,
+        )
+        .authenticated()
+        .with_permission_on(Permission::Owner, "organization")
+        .get(
+            "/orgs/{org_id}/members/{member_id}/permissions/{resource}/{target_id}",
+            ok_handler_three_level_with_segment,
+        )
+        .authenticated()
+        .with_permission_on(Permission::Owner, "organization")
+        .get(
+            "/optional/orgs/{org_id}",
+            ok_handler_one_level_optional_auth,
+        )
+        .might_be_authenticated()
+        .with_permission_on(Permission::Read, "organization")
+        .get(
+            "/named/orgs/{org_id}/members/{member_id}",
+            ok_handler_two_level,
+        )
+        .authenticated()
+        .with_permission_on_param(Permission::Write, "organization", "org_id")
+        .into_router();
+    // Keep the bound socket from setup through the first client request.
+    let server = start_router_owned(
+        app,
+        rustycog_framework::config::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            tls_enabled: false,
+            tls_port: 0,
+            tls_cert_path: String::default(),
+            tls_key_path: String::default(),
+            tls_client_ca_path: String::default(),
+            tls_require_client_cert: false,
+        },
+    )
+    .await
+    .unwrap();
+    (server.local_addrs()[0], server)
 }
 
 fn make_token_for_user(user: Uuid) -> String {
@@ -169,7 +163,7 @@ fn make_tampered_token_for_user(user: Uuid) -> String {
 
 async fn http_get(addr: SocketAddr, path: &str, user: Option<Uuid>) -> reqwest::Response {
     let url = format!("http://{addr}{path}");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let mut req = client.get(&url);
     if let Some(u) = user {
         let token = make_token_for_user(u);
@@ -180,7 +174,10 @@ async fn http_get(addr: SocketAddr, path: &str, user: Option<Uuid>) -> reqwest::
 
 async fn http_get_with_token(addr: SocketAddr, path: &str, token: &str) -> reqwest::Response {
     let url = format!("http://{addr}{path}");
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .send()

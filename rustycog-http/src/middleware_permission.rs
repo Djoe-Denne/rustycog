@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::tracing_middleware::trace_path;
 use crate::rustycog_permission::{Permission, PermissionChecker, ResourceRef, Subject};
 use axum::{
     body::Body,
@@ -76,15 +77,14 @@ pub async fn permission_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let request_path = req.uri().path().to_owned();
-    debug!(path = %request_path, "permission_middleware: entering");
+    debug!(path = %trace_path(&req), "permission_middleware: entering");
 
     let principal = super::middleware_auth::request_principal(req.extensions())?
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let user_id = principal.principal.subject;
 
-    let Some(resource_id) = resolve_resource_id(&guard, &request_path) else {
-        debug!(path = %request_path, "permission_middleware: no resource UUID in path -> FORBIDDEN");
+    let Some(resource_id) = resolve_resource_id(&guard, req.uri().path()) else {
+        debug!(path = %trace_path(&req), "permission_middleware: no resource UUID in path -> FORBIDDEN");
         return Err(StatusCode::FORBIDDEN);
     };
 
@@ -150,15 +150,14 @@ pub async fn optional_permission_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let request_path = req.uri().path().to_owned();
-    debug!(path = %request_path, "optional_permission_middleware: entering");
+    debug!(path = %trace_path(&req), "optional_permission_middleware: entering");
 
     let principal = super::middleware_auth::request_principal(req.extensions())?;
     let named = guard.resource_param.is_some();
-    let Some(resource_id) = resolve_resource_id(&guard, &request_path) else {
+    let Some(resource_id) = resolve_resource_id(&guard, req.uri().path()) else {
         if named {
             debug!(
-                path = %request_path,
+                path = %trace_path(&req),
                 "optional_permission_middleware: named resource UUID missing -> FORBIDDEN"
             );
             return Err(StatusCode::FORBIDDEN);

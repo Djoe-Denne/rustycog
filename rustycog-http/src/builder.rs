@@ -10,6 +10,7 @@ use tower_http::propagate_header::PropagateHeaderLayer;
 use super::middleware_permission::{
     optional_permission_middleware, permission_middleware, PermissionGuard,
 };
+use super::peer::PeerSanGuard;
 use super::{
     handle_panic, health_check,
     jwt_handler::UserIdExtractor,
@@ -53,6 +54,7 @@ pub struct RouteBuilder {
     current_layer: Option<axum::routing::MethodRouter<AppState>>,
     // None: no auth, Some(true): require auth, Some(false): optional auth
     pending_auth: Option<bool>,
+    pending_peers: Vec<PeerSanGuard>,
 }
 
 impl RouteBuilder {
@@ -65,6 +67,7 @@ impl RouteBuilder {
             current_path: None,
             current_layer: None,
             pending_auth: None,
+            pending_peers: Vec::new(),
         }
     }
 
@@ -72,7 +75,7 @@ impl RouteBuilder {
     fn push_current(&mut self) {
         if let (Some(path), Some(layer)) = (self.current_path.take(), self.current_layer.take()) {
             let mut layer = layer;
-            // Apply pending auth as the outermost layer so it runs first
+            // Workload admission wraps authentication, which wraps permissions.
             if let Some(require_auth) = self.pending_auth.take() {
                 layer = if require_auth {
                     layer.route_layer(middleware::from_fn_with_state(
@@ -85,6 +88,9 @@ impl RouteBuilder {
                         optional_auth_middleware,
                     ))
                 };
+            }
+            for guard in self.pending_peers.drain(..) {
+                layer = layer.route_layer(guard);
             }
             let router = std::mem::take(&mut self.router);
             self.router = router.route(&path, layer);
@@ -178,7 +184,8 @@ impl RouteBuilder {
         self
     }
 
-    /// Add nested routes with a prefix
+    /// Add nested routes with a prefix. This leaves the current method router
+    /// pending, so its auth and peer guards never apply to the nested router.
     #[must_use]
     pub fn nest(mut self, prefix: &str, router: Router<AppState>) -> Self {
         self.router = self.router.nest(prefix, router);
@@ -204,6 +211,7 @@ impl RouteBuilder {
                 X_CORRELATION_ID,
             )))
             .layer(middleware::from_fn(tracing_middleware))
+            .layer(PeerSanGuard::provenance())
             .with_state(self.state)
     }
 
@@ -234,6 +242,7 @@ impl RouteBuilder {
 /// Returns an error if the listen address is invalid, TLS certificates cannot
 /// be loaded, the socket cannot be bound, or the server fails while serving.
 pub async fn serve_router(app: Router, config: ServerConfig) -> anyhow::Result<()> {
+    let app = app.layer(PeerSanGuard::provenance());
     if config.tls_enabled {
         super::tls::install_crypto_provider();
         let dual_bind = config.port != 0 && config.port != config.tls_port;
@@ -301,6 +310,23 @@ async fn serve_https(app: Router, config: &ServerConfig) -> anyhow::Result<()> {
 }
 
 impl RouteBuilder {
+    /// Require a verified, short-lived TLS peer with an exact DNS SAN in
+    /// `allowed` for the current method router. Repeated guards all apply.
+    /// Use [`PeerSanGuard`] directly on nested routers.
+    ///
+    /// # Panics
+    ///
+    /// Panics during setup if there is no current method router to protect.
+    #[must_use]
+    pub fn require_peer_san(mut self, allowed: &[&str]) -> Self {
+        assert!(
+            self.current_layer.is_some(),
+            "require_peer_san must follow a route"
+        );
+        self.pending_peers.push(PeerSanGuard::new(allowed));
+        self
+    }
+
     /// Mark the current route as requiring authentication
     #[must_use]
     pub const fn authenticated(mut self) -> Self {

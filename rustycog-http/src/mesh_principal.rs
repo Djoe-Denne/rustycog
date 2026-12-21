@@ -1,37 +1,40 @@
 //! Mesh mode: the gateway verified the JWT and recreated the principal headers.
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use uuid::Uuid;
-use x509_parser::extensions::GeneralName;
 
 use super::jwt_handler::JwtPrincipal;
-use super::tls::PeerClientCertificate;
+use super::peer::{VerifiedPeer, GATEWAY_SAN};
 
 const PRINCIPAL_ISS: &str = "x-principal-iss";
 const PRINCIPAL_SUB: &str = "x-principal-sub";
 
-/// Peer must present a client certificate whose DNS SAN is `gateway_san`.
-pub fn require_gateway_peer(
-    peer: Option<&PeerClientCertificate>,
-    gateway_san: &str,
-) -> Result<(), &'static str> {
-    let peer = peer.ok_or("no client certificate")?;
-    if !has_dns_san(&peer.der, gateway_san) {
-        return Err("client certificate is not the gateway");
+/// The configured gateway can restrict the trust boundary, never expand it.
+fn require_gateway_peer(peer: Option<&VerifiedPeer>, gateway_san: &str) -> Result<(), StatusCode> {
+    let peer = peer.ok_or(StatusCode::UNAUTHORIZED)?;
+    if !gateway_san.eq_ignore_ascii_case(GATEWAY_SAN) || !peer.is_gateway() {
+        return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
 }
 
-/// Principal recreated by the gateway.
-///
-/// Accepted only when the mTLS peer certificate carries `gateway_san` as a DNS
-/// SAN. The chain itself was already verified by the TLS listener.
-pub fn gateway_principal(
-    peer: Option<&PeerClientCertificate>,
+/// Only an authenticated gateway can represent an anonymous mesh request.
+pub(super) fn gateway_principal(
+    peer: Option<&VerifiedPeer>,
     headers: &HeaderMap,
     gateway_san: &str,
-) -> Result<JwtPrincipal, &'static str> {
+) -> Result<Option<JwtPrincipal>, StatusCode> {
     require_gateway_peer(peer, gateway_san)?;
+    if !headers.contains_key(PRINCIPAL_ISS) && !headers.contains_key(PRINCIPAL_SUB) {
+        return Ok(None);
+    }
+    parse_principal(headers).map(Some).map_err(|reason| {
+        tracing::debug!(reason, "Gateway principal rejected");
+        StatusCode::UNAUTHORIZED
+    })
+}
+
+fn parse_principal(headers: &HeaderMap) -> Result<JwtPrincipal, &'static str> {
     let iss = single_header(headers, PRINCIPAL_ISS)?;
     let sub = single_header(headers, PRINCIPAL_SUB)?;
     let sub = Uuid::parse_str(sub).map_err(|_| "x-principal-sub is not a UUID")?;
@@ -58,19 +61,6 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a s
     Ok(value)
 }
 
-fn has_dns_san(der: &[u8], expected: &str) -> bool {
-    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
-        return false;
-    };
-    let Ok(Some(san)) = cert.subject_alternative_name() else {
-        return false;
-    };
-    san.value
-        .general_names
-        .iter()
-        .any(|name| matches!(name, GeneralName::DNSName(dns) if dns.eq_ignore_ascii_case(expected)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,17 +69,17 @@ mod tests {
 
     const GATEWAY: &str = "envoy-mesh";
 
-    fn peer(sans: &[&str], common_name: &str) -> PeerClientCertificate {
+    fn peer(sans: &[&str], common_name: &str) -> VerifiedPeer {
         let mut params =
             CertificateParams::new(sans.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
                 .unwrap();
         params
             .distinguished_name
             .push(DnType::CommonName, common_name);
+        params.not_before = x509_parser::time::ASN1Time::now().to_datetime();
+        params.not_after = params.not_before + std::time::Duration::from_secs(3600);
         let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
-        PeerClientCertificate {
-            der: cert.der().as_ref().to_vec(),
-        }
+        VerifiedPeer::from_verified_leaf(cert.der(), true).unwrap()
     }
 
     fn principal_headers(iss: &str, sub: &str) -> HeaderMap {
@@ -107,6 +97,7 @@ mod tests {
             &principal_headers("https://idp.example/iam", &sub.to_string()),
             GATEWAY,
         )
+        .expect("gateway peer")
         .expect("gateway principal");
         assert_eq!(principal.iss, "https://idp.example/iam");
         assert_eq!(principal.sub, sub);

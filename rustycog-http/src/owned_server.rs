@@ -17,6 +17,8 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 
 use crate::rustycog_config::ServerConfig;
 
+use super::workload_tls::ListenerTls;
+
 /// Absolute deadlines shared with the caller's other owned groups.
 #[derive(Clone, Copy, Debug)]
 pub struct HttpShutdownBudget {
@@ -422,6 +424,14 @@ pub async fn start_router_owned(
     } else {
         None
     };
+    start_prepared_owned(app, &config, tls.map(ListenerTls::Fixed)).await
+}
+
+pub(super) async fn start_prepared_owned(
+    app: Router,
+    config: &ServerConfig,
+    tls: Option<ListenerTls>,
+) -> anyhow::Result<OwnedHttpServer> {
     let mut listeners = Vec::new();
     if !config.tls_enabled || (config.port != 0 && config.port != config.tls_port) {
         let port = config.port;
@@ -447,6 +457,7 @@ pub async fn start_router_owned(
         changed: tokio::sync::Notify::new(),
     });
     let admission = group.clone();
+    let app = app.layer(super::peer::PeerSanGuard::provenance());
     let app = app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let admission = admission.clone();
@@ -508,7 +519,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 
 async fn accept_loop(
     listener: TcpListener,
-    tls: Option<RustlsConfig>,
+    tls: Option<ListenerTls>,
     app: Router,
     group: Arc<Group>,
 ) -> anyhow::Result<()> {
@@ -520,11 +531,10 @@ async fn accept_loop(
             result = listener.accept() => result?,
         };
         let app = app.clone().layer(axum::Extension(ConnectInfo(addr)));
-        let tls = tls.clone();
+        let acceptor = tls.as_ref().map(ListenerTls::snapshot);
         let child_group = group.clone();
         group.spawn(async move {
-            if let Some(tls) = tls {
-                let acceptor = super::tls::PeerClientCertAcceptor::new(tls);
+            if let Some(acceptor) = acceptor {
                 // The TLS handshake itself is part of this registered task.
                 match acceptor.accept(stream, app).await {
                     Ok((stream, app)) => connection(stream, app, child_group).await,

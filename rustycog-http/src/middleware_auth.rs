@@ -10,9 +10,9 @@ use tracing::debug;
 use uuid::Uuid;
 
 use super::jwt_handler::{JwtPrincipal, UserIdExtractor, VerifiedPrincipal};
-use super::mesh_principal::{gateway_principal, require_gateway_peer};
+use super::mesh_principal::gateway_principal;
+use super::peer;
 use super::session_liveness::SessionLivenessError;
-use super::tls::PeerClientCertificate;
 use std::sync::Arc;
 
 /// Authenticated user information extracted from middleware
@@ -135,17 +135,6 @@ fn extract_token(auth_header: &str) -> Option<&str> {
     auth_header.strip_prefix("Bearer ")
 }
 
-fn request_gateway_principal(
-    req: &Request<Body>,
-    gateway_san: &str,
-) -> Result<JwtPrincipal, &'static str> {
-    gateway_principal(
-        req.extensions().get::<PeerClientCertificate>(),
-        req.headers(),
-        gateway_san,
-    )
-}
-
 fn clear_identity(req: &mut Request<Body>) {
     req.extensions_mut().remove::<Uuid>();
     req.extensions_mut().remove::<JwtPrincipal>();
@@ -199,19 +188,18 @@ async fn admit_verified_principal(
 /// Returns [`StatusCode::UNAUTHORIZED`] if the Authorization header is missing,
 /// is not a Bearer token, user ID extraction fails, or the platform session is
 /// revoked. Returns [`StatusCode::SERVICE_UNAVAILABLE`] when the authoritative
-/// liveness decision is unavailable. In mesh mode, returns 401 when the peer is
-/// not the gateway or the principal headers are invalid.
+/// liveness decision is unavailable. Untrusted principal headers or a wrong
+/// mesh peer return 403. Missing authentication or malformed credentials return 401.
 pub async fn auth_middleware(
     State(user_id_extractor): State<Arc<UserIdExtractor>>,
     mut req: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
     clear_identity(&mut req);
+    let peer = peer::admit(&req)?;
     if let Some(gateway_san) = user_id_extractor.gateway_san() {
-        let principal = request_gateway_principal(&req, gateway_san).map_err(|reason| {
-            debug!(reason, "Gateway principal rejected");
-            StatusCode::UNAUTHORIZED
-        })?;
+        let principal =
+            gateway_principal(peer, req.headers(), gateway_san)?.ok_or(StatusCode::UNAUTHORIZED)?;
         return Ok(next
             .run(with_principal(req, principal, &user_id_extractor)?)
             .await);
@@ -256,9 +244,8 @@ pub async fn auth_middleware(
 /// Optional authentication middleware.
 ///
 /// When `trusted_gateway_san` is set, the mTLS peer must be the gateway.
-/// Missing client certificate or a SAN that is not the gateway is 401.
-/// Gateway SAN plus valid principal headers become the user; missing or
-/// invalid headers continue anonymous (no [`Uuid`] in extensions).
+/// Only a verified gateway with both principal headers absent can continue
+/// anonymously. A partial or malformed principal cannot become anonymous.
 ///
 /// When mesh mode is off, a missing token continues anonymous. A presented
 /// malformed, cryptographically invalid, revoked, or unavailable-liveness token
@@ -267,8 +254,9 @@ pub async fn auth_middleware(
 ///
 /// # Errors
 ///
-/// Returns [`StatusCode::UNAUTHORIZED`] in mesh mode when the peer is not the
-/// gateway, or for a presented invalid/revoked direct token. Returns
+/// Returns [`StatusCode::FORBIDDEN`] for untrusted principal headers or a wrong
+/// mesh peer. Missing mesh credentials and invalid or revoked credentials
+/// return [`StatusCode::UNAUTHORIZED`]. Returns
 /// [`StatusCode::SERVICE_UNAVAILABLE`] when a presented platform token cannot
 /// obtain an authoritative liveness decision. Missing direct tokens continue
 /// anonymously.
@@ -278,27 +266,12 @@ pub async fn optional_auth_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     clear_identity(&mut req);
+    let peer = peer::admit(&req)?;
     if let Some(gateway_san) = user_id_extractor.gateway_san() {
-        require_gateway_peer(req.extensions().get::<PeerClientCertificate>(), gateway_san)
-            .map_err(|reason| {
-                debug!(reason, "Gateway principal rejected");
-                StatusCode::UNAUTHORIZED
-            })?;
-        return Ok(match request_gateway_principal(&req, gateway_san) {
-            Ok(principal) => {
-                next.run(with_principal(req, principal, &user_id_extractor)?)
-                    .await
-            }
-            Err(reason) => {
-                if req.headers().contains_key("x-principal-iss")
-                    || req.headers().contains_key("x-principal-sub")
-                {
-                    return Err(StatusCode::UNAUTHORIZED);
-                }
-                debug!(reason, "No gateway principal, continuing without auth");
-                next.run(req).await
-            }
-        });
+        if let Some(principal) = gateway_principal(peer, req.headers(), gateway_san)? {
+            req = with_principal(req, principal, &user_id_extractor)?;
+        }
+        return Ok(next.run(req).await);
     }
 
     if let Some(auth_header) = req.headers().get("Authorization") {

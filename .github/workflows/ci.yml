@@ -61,10 +61,13 @@ jobs:
 
       - uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Run unit tests with coverage
+      - name: Run unit and loopback HTTP tests with coverage
         run: |
           set +e
-          cargo llvm-cov -p rustycog-framework --locked --all-features --no-report --no-fail-fast --lib --bins
+          cargo llvm-cov -p rustycog-framework --locked --all-features --no-report --no-fail-fast \
+            --lib --bins \
+            --test mesh_gateway_auth --test mtls_client_auth \
+            --test permission_middleware --test session_liveness_auth
           test_status=$?
           set -e
 

@@ -220,6 +220,15 @@ Database management utilities:
 - Migration management
 - Repository pattern implementations
 
+`DbConnectionPool` applies PostgreSQL `statement_timeout=3s` and
+`idle_in_transaction_session_timeout=5s` to the writer and each read replica
+at connection startup. These server limits are independent of the client
+checkout and idle-pool timers. A canceled statement inside a transaction
+requires rollback; an idle transaction timeout closes the connection.
+Use a separate migration connection for schema jobs. For specialized runtime
+pools, apply `db::runtime_postgres_options` to SQLx `PgConnectOptions` before
+connecting or pass it to SeaORM `ConnectOptions::map_sqlx_postgres_opts`.
+
 ### `rustycog::events` (`events`)
 Event publishing and subscription:
 - Kafka integration

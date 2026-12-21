@@ -7,7 +7,7 @@
 //! The trait is engine-neutral: `OpenFgaPermissionChecker` is the production
 //! implementation, `InMemoryPermissionChecker` is provided for unit tests, and
 //! `CachedPermissionChecker` decorates any underlying checker with a short-TTL
-//! LRU cache.
+//! cache. See [`invalidation`] for scoped revocation and stream recovery.
 
 pub use crate::rustycog_config::OpenFgaClientConfig;
 use crate::rustycog_core::error::DomainError;
@@ -17,10 +17,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod checker;
+pub mod invalidation;
+
+#[cfg(test)]
+mod invalidation_tests;
 
 pub use checker::{
     CachedPermissionChecker, InMemoryPermissionChecker, MetricsPermissionChecker,
     OpenFgaPermissionChecker,
+};
+pub use invalidation::{
+    PermissionAuthority, PermissionGap, PermissionInvalidator, PermissionNotification,
+    PermissionProof, PermissionRequest, PermissionScope, PermissionSubscription,
+    RevalidatedDecision, ScopeVersion,
 };
 
 /// One stored `OpenFGA` relationship tuple (`user` / `relation` / `object`).

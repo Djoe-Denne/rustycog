@@ -8,9 +8,11 @@ mod mesh_principal;
 pub mod middleware_auth;
 pub mod middleware_permission;
 mod owned_server;
+mod peer;
 pub mod session_liveness;
 mod tls;
 pub mod tracing_middleware;
+mod workload_tls;
 
 pub use builder::{serve_router, AppState, RouteBuilder};
 pub use error::{GenericHttpError, ValidationError};
@@ -27,6 +29,7 @@ pub use middleware_auth::{
 pub use owned_server::{
     start_router_owned, HttpShutdownBudget, HttpShutdownReport, OwnedHttpServer,
 };
+pub use peer::{PeerSanGuard, PeerWorkloadIdentity};
 pub use session_liveness::{
     HttpSessionLivenessChecker, SessionLivenessChecker, SessionLivenessDecision,
     SessionLivenessError, SessionLivenessOutcome, SessionLivenessQuery,
@@ -35,6 +38,7 @@ pub use tls::PeerClientCertificate;
 pub use tracing_middleware::{
     get_correlation_id, get_request_id, tracing_middleware, X_CORRELATION_ID, X_REQUEST_ID,
 };
+pub use workload_tls::{start_workload_router_owned, WorkloadTlsReload};
 
 use axum::{
     http::StatusCode,

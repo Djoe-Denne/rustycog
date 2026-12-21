@@ -19,11 +19,12 @@ use tower::Service;
 
 use crate::rustycog_config::ServerConfig;
 
+use super::peer::{CertificateWindow, PeerWorkloadIdentity, VerifiedPeer};
+
 /// Leaf TLS client certificate presented during the handshake, as raw DER.
 ///
-/// Inserted into [`axum::http::Request`] extensions only when a client
-/// certificate was accepted. Absent when the client did not present a
-/// certificate (optional client auth).
+/// The legacy listeners insert this extension when a certificate was accepted.
+/// The opt-in workload listener shares [`PeerWorkloadIdentity`] instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerClientCertificate {
     /// DER-encoded end-entity (leaf) certificate bytes.
@@ -52,16 +53,31 @@ pub fn rustls_config_with_client_auth(config: &ServerConfig) -> anyhow::Result<R
     let certs = load_certs(&config.tls_cert_path)?;
     let key = load_private_key(&config.tls_key_path)?;
     let roots = load_client_ca_roots(&config.tls_client_ca_path)?;
+    mtls_config(
+        certs,
+        key,
+        Arc::new(roots),
+        config.tls_require_client_cert,
+        rustls::DEFAULT_VERSIONS,
+    )
+}
 
-    let mut verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
-    if !config.tls_require_client_cert {
+pub(super) fn mtls_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    roots: Arc<RootCertStore>,
+    required: bool,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> anyhow::Result<RustlsConfig> {
+    let mut verifier_builder = WebPkiClientVerifier::builder(roots);
+    if !required {
         verifier_builder = verifier_builder.allow_unauthenticated();
     }
     let verifier = verifier_builder
         .build()
         .context("failed to build TLS client certificate verifier")?;
 
-    let mut server_config = rustls::ServerConfig::builder()
+    let mut server_config = rustls::ServerConfig::builder_with_protocol_versions(versions)
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .context("invalid TLS server certificate or private key")?;
@@ -70,7 +86,7 @@ pub fn rustls_config_with_client_auth(config: &ServerConfig) -> anyhow::Result<R
     Ok(RustlsConfig::from_config(Arc::new(server_config)))
 }
 
-fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+pub(super) fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_file_iter(path)
         .with_context(|| format!("failed to read TLS certificate {path}"))?
         .collect::<Result<Vec<_>, _>>()
@@ -81,7 +97,7 @@ fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
+pub(super) fn load_private_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
     PrivateKeyDer::from_pem_file(path)
         .with_context(|| format!("failed to read TLS private key {path}"))
 }
@@ -103,17 +119,25 @@ fn load_client_ca_roots(path: &str) -> anyhow::Result<RootCertStore> {
     Ok(roots)
 }
 
-/// Wraps [`RustlsAcceptor`] so accepted connections inject the peer leaf cert
-/// into request extensions.
+/// Attach evidence from the verified TLS session to the connection's service.
 #[derive(Clone)]
 pub struct PeerClientCertAcceptor {
     inner: RustlsAcceptor,
+    workload: Option<CertificateWindow>,
 }
 
 impl PeerClientCertAcceptor {
     pub fn new(config: RustlsConfig) -> Self {
         Self {
             inner: RustlsAcceptor::new(config),
+            workload: None,
+        }
+    }
+
+    pub(super) fn workload(config: RustlsConfig, window: CertificateWindow) -> Self {
+        Self {
+            inner: RustlsAcceptor::new(config),
+            workload: Some(window),
         }
     }
 }
@@ -129,9 +153,16 @@ where
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
         let inner = self.inner.clone();
+        let workload = self.workload;
         Box::pin(async move {
+            if workload.is_some_and(|window| !window.contains(chrono::Utc::now().timestamp())) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workload listener certificate is outside its validity window",
+                ));
+            }
             let (tls_stream, service) = inner.accept(stream, service).await?;
-            let peer = peer_from_tls_stream(&tls_stream);
+            let peer = peer_from_tls_stream(&tls_stream, workload)?;
             Ok((
                 tls_stream,
                 InjectPeerClientCertService {
@@ -143,22 +174,48 @@ where
     }
 }
 
-fn peer_from_tls_stream<I>(tls_stream: &TlsStream<I>) -> Option<PeerClientCertificate> {
-    tls_stream
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .map(|der| PeerClientCertificate {
-            der: der.as_ref().to_vec(),
-        })
+#[derive(Clone)]
+struct ConnectionPeer {
+    certificate: Option<Arc<PeerClientCertificate>>,
+    evidence: Arc<VerifiedPeer>,
 }
 
-/// Tower service that copies the connection's peer cert into each request.
+fn peer_from_tls_stream<I>(
+    tls_stream: &TlsStream<I>,
+    workload: Option<CertificateWindow>,
+) -> io::Result<Option<ConnectionPeer>> {
+    let connection = tls_stream.get_ref().1;
+    let Some(leaf) = connection
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+    else {
+        if workload.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "missing workload client certificate",
+            ));
+        }
+        return Ok(None);
+    };
+    let tls13 = connection.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+    let mut evidence = VerifiedPeer::from_verified_leaf(leaf, tls13)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid TLS peer leaf"))?;
+    if let Some(local) = workload {
+        evidence.bind_workload_listener(local);
+    }
+    Ok(Some(ConnectionPeer {
+        certificate: workload
+            .is_none()
+            .then(|| Arc::new(PeerClientCertificate { der: leaf.to_vec() })),
+        evidence: Arc::new(evidence),
+    }))
+}
+
+/// Clones of the service share all of the connection's immutable evidence.
 #[derive(Clone)]
 pub struct InjectPeerClientCertService<S> {
     inner: S,
-    peer: Option<PeerClientCertificate>,
+    peer: Option<ConnectionPeer>,
 }
 
 impl<S, B> Service<Request<B>> for InjectPeerClientCertService<S>
@@ -176,9 +233,16 @@ where
     fn call(&mut self, mut req: Request<B>) -> Self::Future {
         // Only the accepted handshake supplies this extension. Preserve the
         // SocketAddr make-service's ConnectInfo layer; never derive a peer here.
-        req.extensions_mut().remove::<PeerClientCertificate>();
-        if let Some(peer) = self.peer.clone() {
-            req.extensions_mut().insert(peer);
+        let extensions = req.extensions_mut();
+        extensions.remove::<Arc<VerifiedPeer>>();
+        extensions.remove::<Arc<PeerWorkloadIdentity>>();
+        extensions.remove::<PeerClientCertificate>();
+        if let Some(peer) = &self.peer {
+            peer.evidence.insert(extensions);
+            // Legacy consumers require an owned Vec. Admission never reads it.
+            if let Some(certificate) = &peer.certificate {
+                extensions.insert(certificate.as_ref().clone());
+            }
         }
         self.inner.call(req)
     }
@@ -196,17 +260,38 @@ mod metadata_tests {
     async fn observe(
         ConnectInfo(addr): ConnectInfo<SocketAddr>,
         peer: Option<Extension<PeerClientCertificate>>,
+        evidence: Option<Extension<Arc<VerifiedPeer>>>,
+        identity: Option<Extension<Arc<PeerWorkloadIdentity>>>,
     ) -> String {
+        assert_eq!(peer.is_some(), evidence.is_some());
+        assert_eq!(peer.is_some(), identity.is_some());
+        if let Some(Extension(identity)) = identity {
+            assert_eq!(identity.dns_sans(), &["fixture"]);
+        }
         let cert = peer.map(|Extension(peer)| peer.der);
         format!("{addr}:{}", cert == Some(vec![1, 2, 3]))
     }
 
-    async fn metadata_response(peer: Option<PeerClientCertificate>) -> String {
+    fn signed_fixture(name: &str) -> Arc<VerifiedPeer> {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.not_before = x509_parser::time::ASN1Time::now().to_datetime();
+        params.not_after = params.not_before + std::time::Duration::from_secs(600);
+        let cert = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        Arc::new(VerifiedPeer::from_verified_leaf(cert.der(), true).unwrap())
+    }
+
+    async fn metadata_response(present: bool) -> String {
         // In-memory make-service target, not a listener or TLS handshake.
         let addr: SocketAddr = "192.0.2.10:4321".parse().unwrap();
         let app = Router::new().route("/", get(observe));
         let mut make = app.into_make_service_with_connect_info::<SocketAddr>();
         let service = Service::<SocketAddr>::call(&mut make, addr).await.unwrap();
+        let peer = present.then(|| ConnectionPeer {
+            certificate: Some(Arc::new(PeerClientCertificate { der: vec![1, 2, 3] })),
+            evidence: signed_fixture("fixture"),
+        });
         let mut service = InjectPeerClientCertService {
             inner: service,
             peer,
@@ -220,6 +305,7 @@ mod metadata_tests {
             .unwrap();
         req.extensions_mut()
             .insert(PeerClientCertificate { der: vec![9, 9, 9] });
+        signed_fixture("unrelated").insert(req.extensions_mut());
         req.extensions_mut().insert(ConnectInfo(
             "203.0.113.99:9999".parse::<SocketAddr>().unwrap(),
         ));
@@ -231,14 +317,11 @@ mod metadata_tests {
 
     #[tokio::test]
     async fn socket_connect_info_survives_certificate_injection() {
-        assert_eq!(
-            metadata_response(Some(PeerClientCertificate { der: vec![1, 2, 3] })).await,
-            "192.0.2.10:4321:true"
-        );
+        assert_eq!(metadata_response(true).await, "192.0.2.10:4321:true");
     }
 
     #[tokio::test]
     async fn absent_handshake_certificate_never_trusts_request_headers_or_extension() {
-        assert_eq!(metadata_response(None).await, "192.0.2.10:4321:false");
+        assert_eq!(metadata_response(false).await, "192.0.2.10:4321:false");
     }
 }

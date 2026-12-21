@@ -13,6 +13,9 @@ use rcgen::{
 use rustycog_framework::config::ServerConfig;
 use rustycog_framework::http::{serve_router, PeerClientCertificate};
 
+#[path = "mtls_client_auth/workload.rs"]
+mod workload;
+
 struct TestPki {
     _dir: tempfile::TempDir,
     server_cert_path: String,

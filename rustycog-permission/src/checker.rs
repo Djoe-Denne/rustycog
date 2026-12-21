@@ -4,8 +4,8 @@
 //!   the `OpenFGA` `Check` HTTP endpoint.
 //! - [`InMemoryPermissionChecker`] is a deterministic implementation intended
 //!   for unit and integration tests.
-//! - [`CachedPermissionChecker`] wraps any inner checker with a short-TTL LRU
-//!   cache from the `moka` crate.
+//! - [`CachedPermissionChecker`] wraps any inner checker with a short-TTL
+//!   cache and optional scoped invalidation.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +17,7 @@ use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use super::invalidation::{PermissionAuthority, PermissionInvalidator, ScopedCache};
 use super::{Permission, PermissionChecker, RelationshipTuple, ResourceRef, Subject};
 
 // =============================================================================
@@ -291,32 +292,53 @@ impl PermissionChecker for InMemoryPermissionChecker {
 // Cache decorator
 // =============================================================================
 
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct CacheKey {
-    subject: Subject,
-    permission: Permission,
-    object_type: &'static str,
-    object_id: uuid::Uuid,
+pub(super) type CacheKey = (Subject, Permission, ResourceRef);
+
+enum DecisionCache {
+    Timed(Cache<CacheKey, bool>),
+    Fenced(ScopedCache),
 }
 
-/// Short-TTL LRU cache around any `PermissionChecker`.
+/// Short-TTL cache around any [`PermissionChecker`].
 ///
-/// Decisions are cached by `(subject, action, resource)`. The cache uses
-/// time-based invalidation only — a revoke in `OpenFGA` is visible once the
-/// cached decision expires. Choose a TTL that balances latency against the
-/// blast radius of a stale allow.
+/// Decisions are keyed by the full `(subject, action, resource)`. Anonymous
+/// wildcard decisions are never cached. For live revocation, use
+/// [`Self::with_invalidation`] and keep the subscription with its reader.
 pub struct CachedPermissionChecker {
     inner: Arc<dyn PermissionChecker>,
-    cache: Cache<CacheKey, bool>,
+    cache: DecisionCache,
 }
 
 impl CachedPermissionChecker {
+    /// Time-based expiration only. A revoke can remain invisible until expiry.
     pub fn new(inner: Arc<dyn PermissionChecker>, ttl: Duration, max_capacity: u64) -> Self {
         let cache = Cache::builder()
             .time_to_live(ttl)
             .max_capacity(max_capacity)
             .build();
-        Self { inner, cache }
+        Self {
+            inner,
+            cache: DecisionCache::Timed(cache),
+        }
+    }
+
+    /// Create a checker and its notification handle. Starts disconnected.
+    ///
+    /// A zero TTL or capacity disables decision storage, preserving the
+    /// revocation checks. See [`super::invalidation`] for the consumer contract.
+    #[must_use]
+    pub fn with_invalidation(
+        inner: Arc<dyn PermissionChecker>,
+        ttl: Duration,
+        max_capacity: u64,
+        authority: Arc<dyn PermissionAuthority>,
+    ) -> (Self, PermissionInvalidator) {
+        let (cache, invalidator) = ScopedCache::new(ttl, max_capacity, authority);
+        let checker = Self {
+            inner,
+            cache: DecisionCache::Fenced(cache),
+        };
+        (checker, invalidator)
     }
 }
 
@@ -328,25 +350,28 @@ impl PermissionChecker for CachedPermissionChecker {
         action: Permission,
         resource: ResourceRef,
     ) -> Result<bool, DomainError> {
+        let cache = match &self.cache {
+            DecisionCache::Fenced(cache) => {
+                return cache
+                    .check(self.inner.as_ref(), subject, action, resource)
+                    .await;
+            }
+            DecisionCache::Timed(cache) => cache,
+        };
+
         // Preserve immediate public->private visibility for anonymous reads;
         // authenticated cache keys below retain both subject kind and authority.
         if subject.is_wildcard() {
             return self.inner.check(subject, action, resource).await;
         }
 
-        let key = CacheKey {
-            subject: subject.clone(),
-            permission: action,
-            object_type: resource.object_type,
-            object_id: resource.object_id,
-        };
-
-        if let Some(hit) = self.cache.get(&key).await {
+        let key = (subject.clone(), action, resource);
+        if let Some(hit) = cache.get(&key).await {
             return Ok(hit);
         }
 
         let decision = self.inner.check(subject, action, resource).await?;
-        self.cache.insert(key, decision).await;
+        cache.insert(key, decision).await;
         Ok(decision)
     }
 }

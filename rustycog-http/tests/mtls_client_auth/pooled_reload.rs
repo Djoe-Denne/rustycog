@@ -259,12 +259,12 @@ async fn rotation_keeps_an_active_h2_stream_and_pins_the_connections_identity() 
         assert!(Arc::ptr_eq(&first, &second));
         release.notify_one();
     };
-    let (held, ()) = timeout(Duration::from_secs(8), async { tokio::join!(hold, rotate) })
+    let (response, ()) = timeout(Duration::from_secs(8), async { tokio::join!(hold, rotate) })
         .await
         .unwrap();
-    assert_eq!(held.status(), StatusCode::OK);
-    assert_eq!(held.version(), hyper::Version::HTTP_2);
-    drop(held);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.version(), hyper::Version::HTTP_2);
+    drop(response);
     drop(holding);
     drop(sender);
     let url = format!("https://{addr}/work");

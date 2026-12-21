@@ -55,7 +55,7 @@ impl PeerWorkloadIdentity {
 
     /// Exclusive certificate expiry, in seconds since the Unix epoch.
     #[must_use]
-    pub fn expires_at_unix_seconds(&self) -> i64 {
+    pub const fn expires_at_unix_seconds(&self) -> i64 {
         self.expires_at
     }
 }
@@ -120,7 +120,7 @@ impl VerifiedPeer {
         })
     }
 
-    pub(super) fn bind_workload_listener(&mut self, local: CertificateWindow) {
+    pub(super) const fn bind_workload_listener(&mut self, local: CertificateWindow) {
         self.local = Some(local);
     }
 
@@ -196,8 +196,9 @@ fn admit_with_clock<B>(
     Ok(peer)
 }
 
-/// An Axum route layer for exact workload DNS SANs. For example, use
-/// `.route_layer(PeerSanGuard::new(&["hive"]))` on a raw method router.
+/// An Axum route layer for exact workload DNS SANs.
+///
+/// Use `.route_layer(PeerSanGuard::new(&["hive"]))` on a raw method router.
 /// The layer never authenticates an end user or replaces a permission check.
 #[derive(Clone)]
 pub struct PeerSanGuard {
@@ -220,7 +221,7 @@ impl PeerSanGuard {
         }
     }
 
-    pub(super) fn provenance() -> Self {
+    pub(super) const fn provenance() -> Self {
         Self { allowed: None }
     }
 

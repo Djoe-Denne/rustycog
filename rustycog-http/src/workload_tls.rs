@@ -41,8 +41,10 @@ impl ListenerTls {
     }
 }
 
-/// Single writer for an owned mTLS listener. The caller supplies rotated files
-/// at half-life and invokes [`Self::reload`]. Dropping this handle leaves the
+/// Single writer for an owned mTLS listener.
+///
+/// The caller supplies rotated files at half-life and invokes
+/// [`Self::reload`]. Dropping this handle leaves the
 /// last generation installed until expiry; there is no detached watcher.
 pub struct WorkloadTlsReload {
     config: ServerConfig,
@@ -87,8 +89,9 @@ impl WorkloadTlsReload {
     }
 }
 
-/// Start an owned, TLS-only workload listener with mandatory TLS 1.3 client
-/// authentication and no per-request legacy DER copy. Clients must present
+/// Start a workload listener with mandatory TLS 1.3 client authentication.
+///
+/// The listener avoids a per-request DER copy. Clients must present
 /// short-lived DNS identities. Bind callers to routes with [`super::PeerSanGuard`].
 ///
 /// `server_dns_san` is the expected local service name. `server_ca_path` is

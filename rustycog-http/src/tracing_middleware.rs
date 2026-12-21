@@ -1,5 +1,5 @@
 use axum::{
-    extract::Request,
+    extract::{MatchedPath, Request},
     http::{HeaderMap, HeaderValue},
     middleware::Next,
     response::Response,
@@ -10,12 +10,28 @@ use uuid::Uuid;
 
 use super::middleware_auth::AuthUser;
 
+#[cfg(test)]
+#[path = "route_trace_tests.rs"]
+mod route_trace_tests;
+
 /// Header name for request ID
 pub const X_REQUEST_ID: &str = "x-request-id";
 /// Header name for correlation ID
 pub const X_CORRELATION_ID: &str = "x-correlation-id";
 
-/// Tracing middleware that adds span information for request tracking
+// Dynamic path segments can carry invitation proofs or other private values.
+// The router's registered template is safe to record even on rejected requests.
+pub(super) fn trace_path<B>(request: &Request<B>) -> &str {
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("<unmatched>", MatchedPath::as_str)
+}
+
+/// Track each request by its method and registered route template.
+///
+/// The `path` field is `<unmatched>` when the router supplied no template.
+/// Request path values and queries are never included in this field.
 pub async fn tracing_middleware(mut request: Request, next: Next) -> Response {
     let start_time = Instant::now();
 
@@ -48,10 +64,8 @@ pub async fn tracing_middleware(mut request: Request, next: Next) -> Response {
         .get::<AuthUser>()
         .map(|auth_user| auth_user.user_id);
 
-    // Get the request method and URI for logging
     let method = request.method().clone();
-    let uri = request.uri().clone();
-    let path = uri.path();
+    let path = trace_path(&request);
 
     // Create a span with all available information
     let span = request_id.as_ref().map_or_else(

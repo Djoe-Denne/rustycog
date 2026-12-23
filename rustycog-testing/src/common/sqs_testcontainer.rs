@@ -99,7 +99,10 @@ impl TestSqs {
             .unwrap_or_else(|| "test".to_string());
         let account_id = sqs_config.account_id.clone();
 
-        // Set environment variables for SQS configuration so our app config picks it up
+        // Set environment variables for SQS configuration so our app config picks it up.
+        // SAFETY: Executed exclusively inside the testcontainer fixture bootstrap before
+        // test service configuration is loaded; these `IAM_QUEUE__*` variables are written
+        // once per singleton fixture initialization in test processes only.
         unsafe {
             // Configure queue type to SQS
             std::env::set_var("IAM_QUEUE__TYPE", "sqs");

@@ -710,6 +710,8 @@ async fn provision_store_and_model(
 fn publish_env(host: &str, port: u16, store_id: &str, authorization_model_id: &str) {
     const PREFIXES: &[&str] = &["MANIFESTO", "HIVE", "TELEGRAPH", "SENTINEL_SYNC"];
     let port_str = port.to_string();
+    // SAFETY: Called once during singleton OpenFGA testcontainer fixture initialization
+    // before dependent test services load configuration from environment variables.
     unsafe {
         for prefix in PREFIXES {
             // `rustycog-config` uses `<PREFIX>_` as the service-prefix
@@ -734,6 +736,11 @@ fn publish_env(host: &str, port: u16, store_id: &str, authorization_model_id: &s
     }
 }
 
+/// Write OpenFGA connection coordinates for one service prefix into process env.
+///
+/// # Safety
+/// Caller must ensure no concurrent thread is reading or mutating the process
+/// environment (invoked once during serialized testcontainer fixture bootstrap).
 unsafe fn publish_env_for_prefix(
     env_prefix: &str,
     host: &str,

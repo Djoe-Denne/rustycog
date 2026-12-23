@@ -318,13 +318,15 @@ impl UserIdExtractor {
         })
     }
 
-    /// Create a new user ID extractor with a default user ID.
+    /// Create a new user ID extractor with a default user ID (test-only).
     ///
-    /// Allows the RS256 path without an HS256 secret when JWKS is configured.
+    /// Restricted to `#[cfg(any(test, feature = "testing"))]` so production
+    /// builds can never accidentally install a fallback default identity.
     ///
     /// # Errors
     ///
     /// Returns [`CommandError`] on the same configuration failures as [`Self::new`].
+    #[cfg(any(test, feature = "testing"))]
     pub fn with_default_user_id(
         auth_config: AuthConfig,
         user_id: Uuid,

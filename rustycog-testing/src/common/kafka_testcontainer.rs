@@ -76,6 +76,9 @@ impl TestKafka {
         if parts.len() == 2 {
             let host = parts[0];
             let port = parts[1];
+            // SAFETY: Executed exclusively inside the testcontainer fixture bootstrap before
+            // test service configuration is read; no concurrent production threads read these
+            // test-only `RUSTYCOG_KAFKA__*` coordinates.
             unsafe {
                 std::env::set_var("RUSTYCOG_KAFKA__HOST", host);
                 std::env::set_var("RUSTYCOG_KAFKA__PORT", port);
